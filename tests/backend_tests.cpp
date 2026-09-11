@@ -235,6 +235,8 @@ private slots:
     void exportOriginalCopiesStreamsAndKeepsTheFrameExactly();
     void exportFallsBackToReencodeWhenTheCopyWillNotMux();
     void copyPlanFollowsTheMeasuredList();
+    void copyPlanJudgesEveryAudioTrack_data();
+    void copyPlanJudgesEveryAudioTrack();
     void exportOriginalHonoursTheCopyPlan_data();
     void exportOriginalHonoursTheCopyPlan();
     void exportDurationHoldsOnBothPaths_data();
@@ -1360,60 +1362,113 @@ void BackendTests::exportFallsBackToReencodeWhenTheCopyWillNotMux() {
 // purpose, and this test is where someone will notice if they add one without a
 // fixture to back it.
 void BackendTests::copyPlanFollowsTheMeasuredList() {
-    const auto plan = [](const char *v, const char *a) {
+    const auto plan = [](const char *v, const QStringList &a) {
         ffmpeg::VideoInfo info;
         info.videoCodec = QString::fromUtf8(v);
-        info.audioCodec = QString::fromUtf8(a);
+        info.audioCodecs = a;
         return ffmpeg::copyPlanFor(info);
     };
 
-    QVERIFY(plan("h264", "aac").video);
-    QVERIFY(plan("h264", "aac").audio);
-    QVERIFY(plan("mpeg4", "aac").video);
-    QVERIFY(plan("mjpeg", "aac").video);
+    QVERIFY(plan("h264", {"aac"}).video);
+    QVERIFY(plan("h264", {"aac"}).audio);
+    QVERIFY(plan("mpeg4", {"aac"}).video);
+    QVERIFY(plan("mjpeg", {"aac"}).video);
 
     // Per stream: H.264 video is fine, MP3 audio is not, and the file gets to
     // keep its video untouched either way.
-    QVERIFY(plan("h264", "mp3").video);
-    QVERIFY(!plan("h264", "mp3").audio);
+    QVERIFY(plan("h264", {"mp3"}).video);
+    QVERIFY(!plan("h264", {"mp3"}).audio);
 
     // AVFoundation will not open VP9 in an MP4 at all.
-    QVERIFY(!plan("vp9", "opus").video);
-    QVERIFY(!plan("vp9", "opus").audio);
+    QVERIFY(!plan("vp9", {"opus"}).video);
+    QVERIFY(!plan("vp9", {"opus"}).audio);
 
     // Unmeasured means re-encode, however plausible it looks.
-    QVERIFY(!plan("hevc", "aac").video);
-    QVERIFY(!plan("prores", "pcm_s16le").video);
+    QVERIFY(!plan("hevc", {"aac"}).video);
+    QVERIFY(!plan("prores", {"pcm_s16le"}).video);
 
     // A file with no audio has no reason to force a re-encode.
-    QVERIFY(plan("h264", "").audio);
+    QVERIFY(plan("h264", {}).audio);
+}
+
+// The export maps EVERY audio stream and settles them with one -c:a, so the
+// audio verdict is only as good as the worst track. Judging the first and
+// applying it to all is the bug this table exists against: an aac in front of
+// an mp3 copied BOTH through, and the mp3 landed in the MP4 where a Mac cannot
+// hear it.
+void BackendTests::copyPlanJudgesEveryAudioTrack_data() {
+    QTest::addColumn<QString>("videoCodec");
+    QTest::addColumn<QStringList>("audioCodecs");
+    QTest::addColumn<bool>("wantVideo");
+    QTest::addColumn<bool>("wantAudio");
+
+    QTest::addRow("aac only") << QStringLiteral("h264") << QStringList{"aac"}
+                              << true << true;
+    QTest::addRow("aac + aac") << QStringLiteral("h264") << QStringList{"aac", "aac"}
+                               << true << true;
+    QTest::addRow("aac + mp3") << QStringLiteral("h264") << QStringList{"aac", "mp3"}
+                               << true << false;
+    QTest::addRow("mp3 + aac") << QStringLiteral("h264") << QStringList{"mp3", "aac"}
+                               << true << false;
+    QTest::addRow("mp3 only") << QStringLiteral("h264") << QStringList{"mp3"}
+                              << true << false;
+
+    // Video keeps its own verdict either way: a copyable codec still copies
+    // while the audio re-encodes, an unmeasured one re-encodes alongside it.
+    QTest::addRow("mjpeg + aac + mp3") << QStringLiteral("mjpeg")
+                                       << QStringList{"aac", "mp3"} << true << false;
+    QTest::addRow("vp9 + aac + mp3") << QStringLiteral("vp9")
+                                     << QStringList{"aac", "mp3"} << false << false;
+}
+
+void BackendTests::copyPlanJudgesEveryAudioTrack() {
+    QFETCH(QString, videoCodec);
+    QFETCH(QStringList, audioCodecs);
+    QFETCH(bool, wantVideo);
+    QFETCH(bool, wantAudio);
+
+    ffmpeg::VideoInfo info;
+    info.videoCodec = videoCodec;
+    info.audioCodecs = audioCodecs;
+    const ffmpeg::CopyPlan plan = ffmpeg::copyPlanFor(info);
+    QCOMPARE(plan.video, wantVideo);
+    QCOMPARE(plan.audio, wantAudio);
 }
 
 void BackendTests::exportOriginalHonoursTheCopyPlan_data() {
     QTest::addColumn<QStringList>("encodeArgs");
     QTest::addColumn<QString>("suffix");
     QTest::addColumn<QString>("wantVideo");
-    QTest::addColumn<QString>("wantAudio");
+    QTest::addColumn<QStringList>("wantAudios");
 
     QTest::addRow("h264 + aac stays as it is")
         << QStringList{"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"}
-        << QStringLiteral("mp4") << QStringLiteral("h264") << QStringLiteral("aac");
+        << QStringLiteral("mp4") << QStringLiteral("h264") << QStringList{"aac"};
     // Video copied, audio rebuilt: the MP3 track survives muxing and then does
     // not exist as far as a Mac is concerned.
     QTest::addRow("h264 + mp3 keeps video, re-encodes audio")
         << QStringList{"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "libmp3lame"}
-        << QStringLiteral("mkv") << QStringLiteral("h264") << QStringLiteral("aac");
+        << QStringLiteral("mkv") << QStringLiteral("h264") << QStringList{"aac"};
     // Neither stream is playable in an MP4, so both are rebuilt.
     QTest::addRow("vp9 + opus is re-encoded whole")
         << QStringList{"-c:v", "libvpx-vp9", "-b:v", "200k", "-c:a", "libopus"}
-        << QStringLiteral("webm") << QStringLiteral("h264") << QStringLiteral("aac");
+        << QStringLiteral("webm") << QStringLiteral("h264") << QStringList{"aac"};
+    // Two audio tracks, only the first copyable - the same sine mapped twice
+    // with per-stream codecs. Judged on the aac alone this used to copy BOTH
+    // through and the mp3 sat in the MP4 unheard; the right answer keeps both
+    // tracks and rebuilds the mp3 as aac.
+    QTest::addRow("h264 + aac + mp3 keeps both, re-encodes audio")
+        << QStringList{"-map", "0:v", "-map", "1:a", "-map", "1:a",
+                       "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                       "-c:a:0", "aac", "-c:a:1", "libmp3lame"}
+        << QStringLiteral("mkv") << QStringLiteral("h264") << QStringList{"aac", "aac"};
 }
 
 void BackendTests::exportOriginalHonoursTheCopyPlan() {
     QFETCH(QStringList, encodeArgs);
     QFETCH(QString, suffix);
     QFETCH(QString, wantVideo);
-    QFETCH(QString, wantAudio);
+    QFETCH(QStringList, wantAudios);
 
     const QString ffmpegBin = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
     QVERIFY(!ffmpegBin.isEmpty());
@@ -1448,7 +1503,7 @@ void BackendTests::exportOriginalHonoursTheCopyPlan() {
     const ffmpeg::VideoInfo info = ffmpeg::probe(out);
     QVERIFY2(info.ok, qPrintable(info.error));
     QCOMPARE(info.videoCodec, wantVideo);
-    QCOMPARE(info.audioCodec, wantAudio);
+    QCOMPARE(info.audioCodecs, wantAudios);
 }
 
 // The two export paths no longer deserve the same duration assertion, so they

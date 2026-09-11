@@ -1,5 +1,7 @@
 #include "ffmpeg.h"
 
+#include <algorithm>
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -84,8 +86,8 @@ VideoInfo probe(const QString &path) {
         if (type == "video" && stream.isEmpty()) {
             stream = candidate;
             info.videoCodec = candidate.value("codec_name").toString();
-        } else if (type == "audio" && info.audioCodec.isEmpty()) {
-            info.audioCodec = candidate.value("codec_name").toString();
+        } else if (type == "audio") {
+            info.audioCodecs << candidate.value("codec_name").toString();
         }
     }
     if (stream.isEmpty()) {
@@ -158,8 +160,14 @@ CopyPlan copyPlanFor(const VideoInfo &info) {
     static const QStringList audioOk{"aac"};
     CopyPlan plan;
     plan.video = videoOk.contains(info.videoCodec);
-    // No audio at all is not a reason to re-encode the file.
-    plan.audio = info.audioCodec.isEmpty() || audioOk.contains(info.audioCodec);
+    // The export maps EVERY audio stream and settles them with one -c:a, so the
+    // verdict has to hold for the worst track, not the first: an mp3 riding
+    // behind an aac would otherwise be copied into the MP4 and gone on a Mac.
+    // An empty list still means no audio, which is no reason to re-encode.
+    plan.audio = std::all_of(info.audioCodecs.begin(), info.audioCodecs.end(),
+                             [](const QString &codec) {
+                                 return audioOk.contains(codec);
+                             });
     return plan;
 }
 

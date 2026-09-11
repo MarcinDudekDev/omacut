@@ -17,7 +17,7 @@ struct VideoInfo {
     bool ok = false;
     QString error;
     QString videoCodec;  // empty if the file has none
-    QString audioCodec;
+    QStringList audioCodecs;  // every audio stream's codec, in order; empty = none
 };
 
 // Which streams of a probed file may be copied into an MP4 rather than
@@ -33,7 +33,9 @@ struct VideoInfo {
 //
 // So it is per stream, not per file. A codec joins this list when a test for it
 // is green, never because it ought to work: HEVC and ProRes are unmeasured and
-// deliberately absent.
+// deliberately absent. The audio flag is one verdict for every track the file
+// carries - the export maps them all behind a single -c:a - so it is only true
+// when ALL of the probed audio streams are on the list.
 struct CopyPlan {
     bool video = false;
     bool audio = false;

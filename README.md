@@ -40,7 +40,7 @@ Exports are always written as MP4 files, regardless of the input video's contain
 
 **Original copies the streams instead of re-encoding them.** The cut is lossless and near-instant, and the frame is untouched, including frame sizes no encoder would accept. Two things follow.
 
-The codec is whatever the source had. A VP9 WebM comes out as VP9 in an MP4 container rather than H.264. For anything recorded with OBS, a phone or a camera that is H.264 already, so nothing changes; it is downloaded WebM that comes out differently. If the MP4 container will not carry the source codec at all — FLV1, for instance — the export re-encodes instead of failing, and says so once.
+The codec is whatever the source had. For anything recorded with OBS, a phone or a camera that is H.264 already, so nothing changes; it is downloaded WebM that comes out differently — VP9 is not on the copy list, so it is re-encoded to H.264 rather than carried over. If the MP4 container will not carry the source codec at all — FLV1, for instance — the export re-encodes instead of failing, quietly: the verdict is decided before ffmpeg runs, so there is nothing to announce. A notice does exist for the narrower case — a copy that was attempted and then refused by the muxer — which says so once.
 
 Copying only happens for formats a Mac will actually open, judged by loading the result with AVFoundation rather than by whether ffmpeg accepted the mux: H.264, MPEG-4 Part 2 and MJPEG video, AAC audio. Anything else is re-encoded, per stream — an H.264 file with MP3 audio keeps its video untouched and gets a new AAC track, because MP3 in an MP4 mixes fine and then is simply not there as far as macOS is concerned. Codecs join that list when a test for them is green, not because they ought to work.
 

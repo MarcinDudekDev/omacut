@@ -4,6 +4,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QMutex>
 #include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -98,7 +99,7 @@ public:
         lastEnd = end;
     }
     Q_INVOKABLE QUrl suggestedExportUrl() const { return {}; }
-    Q_INVOKABLE void exportClip(const QUrl &, double, double) {}
+    Q_INVOKABLE void exportClip(const QUrl &, double, double, int = 0) {}
     Q_INVOKABLE void requestThumbs(double start, double end) {
         ++thumbRequestCount;
         lastThumbStart = start;
@@ -107,6 +108,7 @@ public:
 
     void announceInfo() { emit infoChanged(); }
     void announceExportDone() { emit exportDone(QStringLiteral("/tmp/exported.mp4")); }
+    void announceExportNotice(const QString &message) { emit exportNotice(message); }
 
     int openCount = 0;
     int exportCount = 0;
@@ -123,6 +125,7 @@ signals:
     void statusChanged();
     void themeAccentChanged();
     void exportDone(const QString &path);
+    void exportNotice(const QString &message);
     void exportFailed(const QString &message);
     void loadError(const QString &message);
 
@@ -148,6 +151,28 @@ static QPoint itemCenter(QQuickItem *item) {
 static QString mainQmlPath() {
     return QFileInfo(QString::fromUtf8(__FILE__)).dir().absoluteFilePath(
         QStringLiteral("../src/Main.qml"));
+}
+
+// A warning out of our QML used to scroll by while the suite read green — a
+// Connections handler wired to a signal ShortcutBackend does not declare is
+// exactly that, and it is how the stub drifting from Backend went unnoticed.
+// Trapped warnings name their file, so only ones rooted in src/ count; Qt's
+// own internals warn from qrc or .cpp paths and can never trip this.
+static QtMessageHandler g_previousMessageHandler = nullptr;
+static QMutex g_qmlWarningsMutex;
+static QStringList g_qmlWarnings;
+
+static void trapQmlWarnings(QtMsgType type, const QMessageLogContext &context,
+                          const QString &message) {
+    const QString file = QString::fromUtf8(context.file ? context.file : "");
+    const bool ours = file.contains(QLatin1String("/src/"))
+        && (file.endsWith(QLatin1String(".qml")) || file.endsWith(QLatin1String(".js")));
+    if (ours && (type == QtWarningMsg || type == QtCriticalMsg)) {
+        const QMutexLocker lock(&g_qmlWarningsMutex);
+        g_qmlWarnings.append(file + QLatin1String(": ") + message);
+    }
+    if (g_previousMessageHandler)
+        g_previousMessageHandler(type, context, message);
 }
 
 // Loads Main.qml against a stub backend and keeps the engine alive for as long
@@ -178,6 +203,8 @@ class BackendTests : public QObject {
 
 private slots:
     void initTestCase();
+    void cleanup();
+    void cleanupTestCase();
     void openDialogDelegatesToFilePicker();
     void pickerSelectionLoadsVideo();
     void thumbnailSlotsAreExposedImmediately();
@@ -198,6 +225,7 @@ private slots:
     void qmlSpaceChordsSetTheTrimEdges();
     void qmlZoomFocusesTheSelection();
     void qmlQuitConfirmsUnexportedTrim();
+    void qmlExportNoticeShowsInTheStatusLine();
     void trimArgsReencodeForPreciseCuts();
     void trimArgsScaleTheShorterSide();
     void exportHeightsNeverUpscale();
@@ -233,6 +261,7 @@ private:
 };
 
 void BackendTests::initTestCase() {
+    g_previousMessageHandler = qInstallMessageHandler(trapQmlWarnings);
     QQuickStyle::setStyle(QStringLiteral("Material"));
 
     QVERIFY2(m_dir.isValid(), "temporary directory is valid");
@@ -259,6 +288,22 @@ void BackendTests::initTestCase() {
     QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
     QCOMPARE(proc.exitCode(), 0);
     QVERIFY(QFileInfo::exists(m_videoPath));
+}
+
+// Fails the test that just ran if it produced a warning from our QML — the
+// trap is only a gate if someone checks it, and this is the check.
+void BackendTests::cleanup() {
+    QStringList warnings;
+    {
+        const QMutexLocker lock(&g_qmlWarningsMutex);
+        warnings.swap(g_qmlWarnings);
+    }
+    if (!warnings.isEmpty())
+        QFAIL(qPrintable(warnings.join(QLatin1Char('\n'))));
+}
+
+void BackendTests::cleanupTestCase() {
+    qInstallMessageHandler(g_previousMessageHandler);
 }
 
 QString BackendTests::makeVideo(const QString &name, int width, int height) {
@@ -906,6 +951,27 @@ void BackendTests::qmlQuitConfirmsUnexportedTrim() {
     QTest::keyClick(window, Qt::Key_Return);
     QTRY_VERIFY_WITH_TIMEOUT(!window->isVisible(), 3000);
     QCOMPARE(quitSpy.count(), 1);
+}
+
+// exportNotice is how a successful export that took a different path than
+// asked (a stream copy that had to be re-encoded) reaches the UI. The stub
+// used to lack the signal, so the onExportNotice handler silently never ran
+// while the suite stayed green — this emits through the stub and reads back
+// what the status line actually renders.
+void BackendTests::qmlExportNoticeShowsInTheStatusLine() {
+    ShortcutBackend backend(QUrl::fromLocalFile(m_dir.filePath(QStringLiteral("notice-placeholder.mp4"))),
+                            20.0);
+    QmlHarness harness(backend);
+
+    QVERIFY2(harness.window(), qPrintable(mainQmlPath()));
+    QQuickWindow *window = harness.window();
+    QTRY_VERIFY_WITH_TIMEOUT(window->property("audioOutputReady").toBool(), 3000);
+
+    const QString message = QStringLiteral("Copied streams would not mux; re-encoded");
+    backend.announceExportNotice(message);
+
+    QTRY_COMPARE_WITH_TIMEOUT(window->property("noticeText").toString(), message, 3000);
+    QCOMPARE(window->property("statusText").toString(), message);
 }
 
 void BackendTests::trimArgsReencodeForPreciseCuts() {
